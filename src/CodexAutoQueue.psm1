@@ -187,4 +187,88 @@ function Write-AutoQueueLog {
     Write-Host $line
 }
 
-Export-ModuleMember -Function Get-AutoQueueHome, Read-CodexTask, Write-CodexTask, Write-AutoQueueLog, Get-CodexExecArgs, Get-CodexRunOutcome, Resolve-CodexBin, Invoke-CodexProcess
+function Move-TaskFile {
+    param([string]$Path, [string]$ToFolder)
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $dest = Join-Path $ToFolder ("$stamp-" + (Split-Path $Path -Leaf))
+    Move-Item -LiteralPath $Path -Destination $dest -Force
+    return $dest
+}
+
+function Invoke-AutoQueue {
+    <#
+    Process pending tasks oldest-first (by file name).
+      completed -> moved to done\
+      limited   -> left in pending\, loop stops (nothing else will run either).
+                   If the run had already started a thread, the task is rewritten to
+                   `mode: resume` on that thread so the next try continues instead of restarting.
+      failed    -> attempts += 1; moved to failed\ once attempts >= max_attempts
+    A full transcript of every run goes to logs\<task>-<time>.jsonl.
+    Returns a summary object. -DryRun prints what would run without calling codex.
+    #>
+    param([int]$TimeoutMinutes = 240, [switch]$DryRun)
+    $root = Get-AutoQueueHome
+    $summary = [ordered]@{ completed = 0; limited = 0; failed = 0; skipped = 0 }
+    $files = @(Get-ChildItem -LiteralPath (Join-Path $root 'pending') -Filter '*.task' -File | Sort-Object Name)
+    if ($files.Count -eq 0) { return [pscustomobject]$summary }
+
+    foreach ($f in $files) {
+        try { $task = Read-CodexTask $f.FullName }
+        catch {
+            Write-AutoQueueLog "INVALID $($f.Name): $($_.Exception.Message)"
+            $dest = Move-TaskFile $f.FullName (Join-Path $root 'failed')
+            Set-Content -LiteralPath "$dest.error.txt" -Value $_.Exception.Message -Encoding UTF8
+            $summary.failed++; continue
+        }
+        $codexArgs = Get-CodexExecArgs $task
+        if ($DryRun) {
+            Write-AutoQueueLog "DRYRUN $($f.Name): codex $($codexArgs -join ' ')  <<< $($task.prompt.Split("`n")[0])"
+            $summary.skipped++; continue
+        }
+
+        Write-AutoQueueLog "START $($f.Name) mode=$($task.mode) cwd=$($task.cwd)"
+        $wd = if ($task.cwd) { $task.cwd } else { $HOME }
+        $run = Invoke-CodexProcess -Arguments $codexArgs -Prompt $task.prompt -WorkingDirectory $wd -TimeoutMinutes $TimeoutMinutes
+        $logFile = Join-Path $root ('logs\' + $f.BaseName + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.jsonl')
+        [System.IO.File]::WriteAllText($logFile, $run.output, (New-Object System.Text.UTF8Encoding($false)))
+        $outcome = Get-CodexRunOutcome -ExitCode $run.exit_code -Output $run.output
+
+        switch ($outcome.state) {
+            'completed' {
+                $dest = Move-TaskFile $f.FullName (Join-Path $root 'done')
+                Write-AutoQueueLog "DONE  $($f.Name) -> $(Split-Path $dest -Leaf)"
+                $summary.completed++
+            }
+            'limited' {
+                # Only switch to resume if the agent actually did something; a thread that hit the
+                # limit on its first request is empty, and "continue" would mean nothing to it.
+                $madeProgress = $run.output -match '"type"\s*:\s*"item\.completed"'
+                if ($outcome.thread_id -and $madeProgress -and $task.mode -ne 'resume') {
+                    $task.mode = 'resume'; $task.session = $outcome.thread_id
+                    $task.prompt = 'You were interrupted by a usage limit. Continue the task from where you stopped.'
+                    Write-CodexTask $task
+                    Write-AutoQueueLog "LIMIT $($f.Name): cut off mid-run, will resume thread $($outcome.thread_id)"
+                } else {
+                    Write-AutoQueueLog "LIMIT $($f.Name): usage limit still active, will retry next run"
+                }
+                $summary.limited++
+                return [pscustomobject]$summary
+            }
+            default {
+                $task.attempts = [int]$task.attempts + 1
+                if ($task.attempts -ge [int]$task.max_attempts) {
+                    Write-CodexTask $task
+                    $dest = Move-TaskFile $f.FullName (Join-Path $root 'failed')
+                    Write-AutoQueueLog "FAIL  $($f.Name): gave up after $($task.attempts) attempts (exit $($run.exit_code)), see $logFile"
+                } else {
+                    Write-CodexTask $task
+                    Write-AutoQueueLog "FAIL  $($f.Name): attempt $($task.attempts)/$($task.max_attempts) (exit $($run.exit_code)), see $logFile"
+                }
+                $summary.failed++
+            }
+        }
+    }
+    return [pscustomobject]$summary
+}
+
+Export-ModuleMember -Function Get-AutoQueueHome, Read-CodexTask, Write-CodexTask, Write-AutoQueueLog, Get-CodexExecArgs, Get-CodexRunOutcome, Resolve-CodexBin, Invoke-CodexProcess, Invoke-AutoQueue
