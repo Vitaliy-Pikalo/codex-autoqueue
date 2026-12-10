@@ -1,0 +1,7 @@
+mode: new
+cwd: C:\code\my-project
+sandbox: workspace-write
+approvals: auto
+---
+Add unit tests for the date parsing helpers in src/dates.ts.
+Run the test suite and fix anything that fails. Do not change public APIs.

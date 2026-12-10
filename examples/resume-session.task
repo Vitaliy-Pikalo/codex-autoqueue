@@ -1,0 +1,7 @@
+# find session ids with: codex resume  (or in ~\.codex\sessions)
+mode: resume
+session: 01a25edf-7bbe-7c90-a6fe-d6b08f58fa20
+cwd: C:\code\my-project
+max_attempts: 2
+---
+Finish the migration, then summarize what changed.
