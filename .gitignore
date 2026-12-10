@@ -1,0 +1,4 @@
+# runtime state (queue, logs) lives in ~/.codex-autoqueue, never in the repo
+*.log
+.codex-autoqueue/
+tests/.tmp/
