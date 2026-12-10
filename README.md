@@ -92,6 +92,8 @@ A file with no `---` line is treated as a plain prompt for a new task.
 - `codex exec` can't stop to ask you for approval; it rejects approval requests. `approvals: auto` routes them to Codex's automatic reviewer instead. Neither option skips the sandbox.
 - Nothing here uses `--dangerously-bypass-approvals-and-sandbox`.
 - Your PC has to be on and you have to be signed in (a locked screen is fine). Use `-Wake` if it sleeps.
+- `-Wake` also needs wake timers on: `powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1` (and `/setdcvalueindex` for battery), then `powercfg /setactive SCHEME_CURRENT`.
+- Most newer laptops use Modern Standby (`powercfg /a` shows "S0 Low Power Idle"). There, a sleeping PC may not wake on schedule at all. The reliable fix is to keep it awake while plugged in (Settings > System > Power > "When plugged in, put my device to sleep after: Never").
 
 ## Codex desktop app
 
