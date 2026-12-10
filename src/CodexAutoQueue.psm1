@@ -166,4 +166,25 @@ function Invoke-CodexProcess {
     return [pscustomobject]@{ exit_code = $code; output = $output; timed_out = $timedOut }
 }
 
-Export-ModuleMember -Function Get-AutoQueueHome, Read-CodexTask, Get-CodexExecArgs, Get-CodexRunOutcome, Resolve-CodexBin, Invoke-CodexProcess
+function Write-CodexTask {
+    <# Serialize a task object back to its .task file (header + --- + prompt). #>
+    param([Parameter(Mandatory)]$Task, [string]$Path = $Task.path)
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($k in 'mode', 'cwd', 'sandbox', 'session', 'model', 'max_attempts', 'attempts') {
+        $v = $Task.$k
+        if ($null -ne $v -and "$v" -ne '') { $lines.Add("${k}: $v") }
+    }
+    $lines.Add('---')
+    $lines.Add($Task.prompt)
+    [System.IO.File]::WriteAllText($Path, ($lines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Write-AutoQueueLog {
+    param([Parameter(Mandatory)][string]$Message)
+    $log = Join-Path (Get-AutoQueueHome) 'logs\autoqueue.log'
+    $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+    Add-Content -LiteralPath $log -Value $line -Encoding UTF8
+    Write-Host $line
+}
+
+Export-ModuleMember -Function Get-AutoQueueHome, Read-CodexTask, Write-CodexTask, Write-AutoQueueLog, Get-CodexExecArgs, Get-CodexRunOutcome, Resolve-CodexBin, Invoke-CodexProcess
