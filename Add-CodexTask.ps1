@@ -16,6 +16,7 @@ param(
     [Parameter(ParameterSetName = 'Session')][string]$Session,
     [ValidateSet('read-only', 'workspace-write', 'danger-full-access')][string]$Sandbox = 'workspace-write',
     [string]$Model,
+    [switch]$AutoApprove,   # pass --approve-for-me: codex's reviewer answers approval requests instead of rejecting them
     [int]$MaxAttempts = 3,
     [string]$Name
 )
@@ -36,7 +37,7 @@ if (-not $Name) {
 $path = Join-Path (Get-AutoQueueHome) "pending\$Name.task"
 $task = [pscustomobject]@{
     path = $path; mode = $mode; cwd = $Cwd; sandbox = $Sandbox; session = $Session
-    model = $Model; max_attempts = $MaxAttempts; attempts = 0; prompt = $Prompt
+    model = $Model; approvals = $(if ($AutoApprove) { 'auto' } else { 'manual' }); max_attempts = $MaxAttempts; attempts = 0; prompt = $Prompt
 }
 Write-CodexTask $task
 Read-CodexTask $path | Out-Null   # validate what we wrote

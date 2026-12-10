@@ -25,6 +25,7 @@ function Read-CodexTask {
         sandbox: workspace-write
         session: <uuid>      (required for mode: resume)
         model: <model>       (optional)
+        approvals: manual    (manual | auto; auto passes --approve-for-me)
         max_attempts: 3      (optional)
         ---
         prompt text, any number of lines
@@ -35,7 +36,7 @@ function Read-CodexTask {
     $lines = @(Get-Content -LiteralPath $Path -Encoding UTF8)
     $task = [ordered]@{
         path = $Path; mode = 'new'; cwd = $null; sandbox = 'workspace-write'
-        session = $null; model = $null; max_attempts = 3; attempts = 0; prompt = ''
+        session = $null; model = $null; approvals = 'manual'; max_attempts = 3; attempts = 0; prompt = ''
     }
     $sep = [array]::IndexOf($lines, '---')
     $body = $lines
@@ -55,6 +56,7 @@ function Read-CodexTask {
 
     if ($task.mode -notin $script:AllowedModes) { throw "mode must be one of $($script:AllowedModes -join ', ') in $Path" }
     if ($task.sandbox -notin $script:AllowedSandbox) { throw "sandbox must be one of $($script:AllowedSandbox -join ', ') in $Path" }
+    if ($task.approvals -notin 'manual', 'auto') { throw "approvals must be manual or auto in $Path" }
     if ($task.mode -eq 'resume' -and -not $task.session) { throw "mode: resume needs a session: line in $Path" }
     if ($task.mode -eq 'new' -and -not $task.prompt) { throw "mode: new needs a prompt in $Path" }
     if ($task.mode -ne 'new' -and -not $task.prompt) { $task.prompt = 'continue where you left off' }
@@ -74,6 +76,9 @@ function Get-CodexExecArgs {
     $a.Add('--sandbox'); $a.Add($Task.sandbox)
     if ($Task.cwd)   { $a.Add('--cd'); $a.Add($Task.cwd) }
     if ($Task.model) { $a.Add('--model'); $a.Add($Task.model) }
+    # codex exec can't ask you to approve anything, it rejects the request. 'auto' routes those
+    # requests through codex's automatic reviewer (--approve-for-me) instead.
+    if ($Task.PSObject.Properties['approvals'] -and $Task.approvals -eq 'auto') { $a.Add('--approve-for-me') }
     switch ($Task.mode) {
         'resume-last' { $a.Add('resume'); $a.Add('--last') }
         'resume'      { $a.Add('resume'); $a.Add($Task.session) }
@@ -205,7 +210,7 @@ function Write-CodexTask {
     <# Serialize a task object back to its .task file (header + --- + prompt). #>
     param([Parameter(Mandatory)]$Task, [string]$Path = $Task.path)
     $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($k in 'mode', 'cwd', 'sandbox', 'session', 'model', 'max_attempts', 'attempts') {
+    foreach ($k in 'mode', 'cwd', 'sandbox', 'session', 'model', 'approvals', 'max_attempts', 'attempts') {
         $v = $Task.$k
         if ($null -ne $v -and "$v" -ne '') { $lines.Add("${k}: $v") }
     }
