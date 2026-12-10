@@ -4,6 +4,11 @@ rem Records its args to %FAKE_CODEX_LOG%.args and its stdin to %FAKE_CODEX_LOG%.
 echo %*> "%FAKE_CODEX_LOG%.args"
 more > "%FAKE_CODEX_LOG%.stdin"
 echo {"type":"thread.started","thread_id":"fake-thread-1"}
+if "%FAKE_CODEX_MODE%"=="limit-mid" (
+  echo {"type":"item.completed","item":{"type":"agent_message","text":"halfway"}}
+  echo {"type":"error","message":"You've hit your usage limit."}
+  exit /b 1
+)
 if "%FAKE_CODEX_MODE%"=="limit" (
   echo {"type":"error","message":"You've hit your usage limit. Try again after 07:30."}
   exit /b 1
