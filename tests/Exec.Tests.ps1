@@ -9,6 +9,9 @@ Assert-Equal 'exec --json --skip-git-repo-check --sandbox workspace-write --cd C
 $s = $base.PSObject.Copy(); $s.mode = 'resume'; $s.session = 'abc-123'; $s.model = 'gpt-5.5'
 Assert-Equal 'exec --json --skip-git-repo-check --sandbox workspace-write --cd C:\repo --model gpt-5.5 resume abc-123 -' ((Get-CodexExecArgs $s) -join ' ') 'resume by id with model'
 
+$auto = $base.PSObject.Copy(); $auto | Add-Member approvals 'auto'
+Assert-Equal 'exec --json --skip-git-repo-check --sandbox workspace-write --cd C:\repo --approve-for-me -' ((Get-CodexExecArgs $auto) -join ' ') 'approvals: auto adds --approve-for-me'
+
 Write-Host 'Get-CodexRunOutcome'
 $ok = '{"type":"thread.started","thread_id":"t-1"}' + "`n" + '{"type":"turn.completed"}'
 $o = Get-CodexRunOutcome -ExitCode 0 -Output $ok
