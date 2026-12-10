@@ -108,4 +108,62 @@ function Get-CodexRunOutcome {
     return [pscustomobject]@{ state = $state; thread_id = $thread }
 }
 
-Export-ModuleMember -Function Get-AutoQueueHome, Read-CodexTask, Get-CodexExecArgs, Get-CodexRunOutcome
+function Resolve-CodexBin {
+    <# Path to the codex launcher. Override with $env:CODEX_AUTOQUEUE_CODEX_BIN (used by tests). #>
+    if ($env:CODEX_AUTOQUEUE_CODEX_BIN) { return $env:CODEX_AUTOQUEUE_CODEX_BIN }
+    foreach ($name in 'codex.cmd', 'codex.exe', 'codex') {
+        $c = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($c) { return $c.Source }
+    }
+    throw 'codex CLI not found on PATH. Install it with: npm install -g @openai/codex'
+}
+
+function Invoke-CodexProcess {
+    <#
+    Run codex with the given args, send the prompt on stdin (UTF-8, no BOM), capture stdout+stderr.
+    .cmd launchers (npm shims) are run through cmd.exe. Returns exit code and combined output.
+    #>
+    param(
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][string]$Prompt,
+        [string]$WorkingDirectory = $PWD.Path,
+        [int]$TimeoutMinutes = 240
+    )
+    $bin = Resolve-CodexBin
+    $quoted = ($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    if ($bin -match '\.(cmd|bat)$') {
+        $psi.FileName = $env:ComSpec
+        $psi.Arguments = '/d /s /c ""' + $bin + '" ' + $quoted + '"'
+    } else {
+        $psi.FileName = $bin
+        $psi.Arguments = $quoted
+    }
+    $psi.WorkingDirectory = $WorkingDirectory
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Prompt)
+    $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $p.StandardInput.Close()
+
+    $timedOut = -not $p.WaitForExit($TimeoutMinutes * 60 * 1000)
+    if ($timedOut) {
+        # kill the whole tree: cmd.exe -> node -> codex
+        & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null
+        $p.WaitForExit()
+    }
+    $output = $outTask.Result + "`n" + $errTask.Result
+    $code = if ($timedOut) { 124 } else { $p.ExitCode }
+    return [pscustomobject]@{ exit_code = $code; output = $output; timed_out = $timedOut }
+}
+
+Export-ModuleMember -Function Get-AutoQueueHome, Read-CodexTask, Get-CodexExecArgs, Get-CodexRunOutcome, Resolve-CodexBin, Invoke-CodexProcess
