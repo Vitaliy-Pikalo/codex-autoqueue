@@ -62,4 +62,50 @@ function Read-CodexTask {
     return [pscustomobject]$task
 }
 
-Export-ModuleMember -Function Get-AutoQueueHome, Read-CodexTask
+function Get-CodexExecArgs {
+    <#
+    Build the argument list for `codex exec`. The prompt is NOT included: it is sent on stdin
+    via the '-' placeholder, so multi-line prompts and quotes survive Windows argument parsing.
+    Global options must come before the `resume` subcommand.
+    #>
+    param([Parameter(Mandatory)]$Task)
+    $a = New-Object System.Collections.Generic.List[string]
+    $a.Add('exec'); $a.Add('--json'); $a.Add('--skip-git-repo-check')
+    $a.Add('--sandbox'); $a.Add($Task.sandbox)
+    if ($Task.cwd)   { $a.Add('--cd'); $a.Add($Task.cwd) }
+    if ($Task.model) { $a.Add('--model'); $a.Add($Task.model) }
+    switch ($Task.mode) {
+        'resume-last' { $a.Add('resume'); $a.Add('--last') }
+        'resume'      { $a.Add('resume'); $a.Add($Task.session) }
+    }
+    $a.Add('-')
+    return ,$a.ToArray()
+}
+
+$script:LimitPattern = '(?i)usage[ _-]?limit|hit your limit|reached your limit|rate[ _-]?limit|too many requests|wait for limits to reset|try again (after|at|in)'
+
+function Get-CodexRunOutcome {
+    <#
+    Classify a finished `codex exec` run.
+      completed : exit 0
+      limited   : non-zero exit and the output mentions a usage / rate limit
+      failed    : anything else
+    To avoid misreading a task whose *content* mentions rate limits (e.g. "add rate limiting
+    to the API"), only non-zero runs are checked, and only on plain stderr lines and JSONL
+    events of type error / turn.failed - never on agent messages or command output.
+    Also returns the thread id from the JSONL stream (thread.started), so a task cut off
+    mid-run can be resumed instead of restarted from scratch.
+    #>
+    param([int]$ExitCode, [string]$Output)
+    $thread = $null
+    if ($Output -match '"thread_id"\s*:\s*"([^"]+)"') { $thread = $Matches[1] }
+    $errorText = (($Output -split "`r?`n") | Where-Object {
+        ($_ -notmatch '^\s*\{') -or ($_ -match '"type"\s*:\s*"(error|turn\.failed)"')
+    }) -join "`n"
+    if ($ExitCode -eq 0) { $state = 'completed' }
+    elseif ($errorText -match $script:LimitPattern) { $state = 'limited' }
+    else { $state = 'failed' }
+    return [pscustomobject]@{ state = $state; thread_id = $thread }
+}
+
+Export-ModuleMember -Function Get-AutoQueueHome, Read-CodexTask, Get-CodexExecArgs, Get-CodexRunOutcome
