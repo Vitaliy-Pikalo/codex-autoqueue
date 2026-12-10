@@ -105,7 +105,42 @@ function Get-CodexRunOutcome {
     if ($ExitCode -eq 0) { $state = 'completed' }
     elseif ($errorText -match $script:LimitPattern) { $state = 'limited' }
     else { $state = 'failed' }
-    return [pscustomobject]@{ state = $state; thread_id = $thread }
+    $hint = $null
+    if ($state -eq 'limited' -and $errorText -match '(?i)try again (?:at|after|in) ([^\r\n"]+?)\.?(?:"|\r?\n|$)') { $hint = $Matches[1].Trim() }
+    return [pscustomobject]@{ state = $state; thread_id = $thread; reset_hint = $hint }
+}
+
+function ConvertTo-ResetTime {
+    <#
+    Turn codex's "try again at/after/in ..." text into a local DateTime, or $null if unsure.
+    Handles "3:57 PM", "Dec 10, 07:30", "Dec 10, 2026 7:30 AM", "45 minutes", "2 hours".
+    A bare time earlier than now means tomorrow.
+    #>
+    param([string]$Hint, [datetime]$Now = (Get-Date))
+    if (-not $Hint) { return $null }
+    if ($Hint -match '^(\d+)\s*(minute|min|hour|hr|day)s?$') {
+        $n = [int]$Matches[1]
+        switch -Regex ($Matches[2]) { '^min' { return $Now.AddMinutes($n) } '^h' { return $Now.AddHours($n) } '^day' { return $Now.AddDays($n) } }
+    }
+    # Exact formats only: loose TryParse reads "Dec 12, 07:30" as a year/hour mix.
+    $culture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
+    $formats = [string[]]@(
+        'h:mm tt', 'h:mmtt', 'H:mm', 'HH:mm',
+        'MMM d, H:mm', 'MMM d, HH:mm', 'MMM d, h:mm tt', 'MMM d H:mm', 'MMM d h:mm tt',
+        'MMM d, yyyy H:mm', 'MMM d, yyyy h:mm tt', 'MMMM d, H:mm', 'MMMM d, h:mm tt', 'M/d/yyyy h:mm tt', 'M/d/yyyy H:mm'
+    )
+    $parsed = [datetime]::MinValue
+    $clean = ($Hint -replace '\s+', ' ').Trim()
+    if (-not [datetime]::TryParseExact($clean, $formats, $culture, [Globalization.DateTimeStyles]::AllowWhiteSpaces, [ref]$parsed)) { return $null }
+    $hasDate = $clean -match '(?i)^[a-z]|/'
+    if (-not $hasDate) {
+        $parsed = $Now.Date.Add($parsed.TimeOfDay)
+        if ($parsed -le $Now) { $parsed = $parsed.AddDays(1) }
+    } elseif ($Hint -notmatch '\b\d{4}\b') {
+        $parsed = New-Object DateTime($Now.Year, $parsed.Month, $parsed.Day, $parsed.Hour, $parsed.Minute, 0)
+        if ($parsed -lt $Now.AddDays(-1)) { $parsed = $parsed.AddYears(1) }   # "Jan 2" seen in late December
+    }
+    return $parsed
 }
 
 function Resolve-CodexBin {
@@ -206,11 +241,24 @@ function Invoke-AutoQueue {
     A full transcript of every run goes to logs\<task>-<time>.jsonl.
     Returns a summary object. -DryRun prints what would run without calling codex.
     #>
-    param([int]$TimeoutMinutes = 240, [switch]$DryRun)
+    param([int]$TimeoutMinutes = 240, [switch]$DryRun, [switch]$Force)
     $root = Get-AutoQueueHome
-    $summary = [ordered]@{ completed = 0; limited = 0; failed = 0; skipped = 0 }
+    $summary = [ordered]@{ completed = 0; limited = 0; failed = 0; skipped = 0; waiting_until = $null }
     $files = @(Get-ChildItem -LiteralPath (Join-Path $root 'pending') -Filter '*.task' -File | Sort-Object Name)
     if ($files.Count -eq 0) { return [pscustomobject]$summary }
+
+    # If the last limit message told us when it resets, don't poke codex before then.
+    # Every attempt opens a new (empty) thread in your Codex history, so polling blindly is noisy.
+    $nextTryFile = Join-Path $root 'next-try.txt'
+    if ((Test-Path -LiteralPath $nextTryFile) -and -not $Force -and -not $DryRun) {
+        $nextTry = [datetime]::MinValue
+        $raw = (Get-Content -LiteralPath $nextTryFile -Raw).Trim()
+        if ([datetime]::TryParse($raw, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$nextTry) -and (Get-Date) -lt $nextTry) {
+            $summary.waiting_until = $nextTry
+            return [pscustomobject]$summary
+        }
+        Remove-Item -LiteralPath $nextTryFile -Force
+    }
 
     foreach ($f in $files) {
         try { $task = Read-CodexTask $f.FullName }
@@ -236,6 +284,7 @@ function Invoke-AutoQueue {
         switch ($outcome.state) {
             'completed' {
                 $dest = Move-TaskFile $f.FullName (Join-Path $root 'done')
+                if (Test-Path -LiteralPath $nextTryFile) { Remove-Item -LiteralPath $nextTryFile -Force }  # usage is back
                 Write-AutoQueueLog "DONE  $($f.Name) -> $(Split-Path $dest -Leaf)"
                 $summary.completed++
             }
@@ -249,7 +298,14 @@ function Invoke-AutoQueue {
                     Write-CodexTask $task
                     Write-AutoQueueLog "LIMIT $($f.Name): cut off mid-run, will resume thread $($outcome.thread_id)"
                 } else {
-                    Write-AutoQueueLog "LIMIT $($f.Name): usage limit still active, will retry next run"
+                    Write-AutoQueueLog "LIMIT $($f.Name): usage limit still active"
+                }
+                $resetAt = ConvertTo-ResetTime $outcome.reset_hint
+                if ($resetAt -and $resetAt -gt (Get-Date) -and $resetAt -lt (Get-Date).AddDays(8)) {
+                    $resetAt = $resetAt.AddMinutes(1)   # small buffer past the reset
+                    Set-Content -LiteralPath $nextTryFile -Value $resetAt.ToString('o') -Encoding ASCII
+                    $summary.waiting_until = $resetAt
+                    Write-AutoQueueLog "WAIT  codex says try again $($outcome.reset_hint); next attempt after $($resetAt.ToString('yyyy-MM-dd HH:mm'))"
                 }
                 $summary.limited++
                 return [pscustomobject]$summary
@@ -271,4 +327,4 @@ function Invoke-AutoQueue {
     return [pscustomobject]$summary
 }
 
-Export-ModuleMember -Function Get-AutoQueueHome, Read-CodexTask, Write-CodexTask, Write-AutoQueueLog, Get-CodexExecArgs, Get-CodexRunOutcome, Resolve-CodexBin, Invoke-CodexProcess, Invoke-AutoQueue
+Export-ModuleMember -Function Get-AutoQueueHome, Read-CodexTask, Write-CodexTask, Write-AutoQueueLog, Get-CodexExecArgs, Get-CodexRunOutcome, ConvertTo-ResetTime, Resolve-CodexBin, Invoke-CodexProcess, Invoke-AutoQueue
